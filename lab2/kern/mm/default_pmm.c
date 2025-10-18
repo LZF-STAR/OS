@@ -67,6 +67,7 @@ default_init(void) {
 
 static void
 default_init_memmap(struct Page *base, size_t n) {
+    // 连续n个物理页-> 被管理的页块
     assert(n > 0);
     struct Page *p = base;
     for (; p != base + n; p ++) {
@@ -87,6 +88,7 @@ default_init_memmap(struct Page *base, size_t n) {
                 list_add_before(le, &(base->page_link));
                 break;
             } else if (list_next(le) == &free_list) {
+                // 到最后了， 加在链表末尾 （自己看的注释，不要放入git...)
                 list_add(le, &(base->page_link));
             }
         }
