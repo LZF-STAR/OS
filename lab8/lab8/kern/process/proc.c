@@ -712,6 +712,189 @@ load_icode(int fd, int argc, char **kargv)
      * (8) if up steps failed, you should cleanup the env.
      */
     
+    if (current->mm != NULL) {
+        panic("load_icode: current->mm must be empty.\n");
+    }
+
+    int ret = -E_NO_MEM;
+    struct mm_struct *mm;
+    if ((mm = mm_create()) == NULL) {
+        goto bad_mm;
+    }
+
+    if (setup_pgdir(mm) != 0) {
+        goto bad_pgdir_cleanup_mm;
+    }
+
+    struct elfhdr elf;
+    struct proghdr ph;
+    if ((ret = load_icode_read(fd, &elf, sizeof(struct elfhdr), 0)) != 0) {
+        goto bad_elf_cleanup_pgdir;
+    }
+
+    if (elf.e_magic != ELF_MAGIC) {
+        ret = -E_INVAL_ELF;
+        goto bad_elf_cleanup_pgdir;
+    }
+
+    struct proghdr *ph_base = &ph;
+    uint32_t vm_flags, perm;
+    struct Page *page;
+    // (3) copy TEXT/DATA/BSS parts in binary to memory space of process
+    uint32_t i;
+    for (i = 0; i < elf.e_phnum; i ++) {
+        if ((ret = load_icode_read(fd, &ph, sizeof(struct proghdr), elf.e_phoff + i * sizeof(struct proghdr))) != 0) {
+             goto bad_cleanup_mmap;
+        }
+        if (ph.p_type != ELF_PT_LOAD) {
+            continue ;
+        }
+        if (ph.p_filesz > ph.p_memsz) {
+            ret = -E_INVAL_ELF;
+            goto bad_cleanup_mmap;
+        }
+        if (ph.p_filesz == 0) {
+            continue ;
+        }
+        vm_flags = 0, perm = PTE_U | PTE_V;
+        if (ph.p_flags & ELF_PF_X) vm_flags |= VM_EXEC;
+        if (ph.p_flags & ELF_PF_W) vm_flags |= VM_WRITE;
+        if (ph.p_flags & ELF_PF_R) vm_flags |= VM_READ;
+        if (vm_flags & VM_WRITE) perm |= PTE_W;
+        if (vm_flags & VM_EXEC) perm |= PTE_X;
+
+        if ((ret = mm_map(mm, ph.p_va, ph.p_memsz, vm_flags, NULL)) != 0) {
+            goto bad_cleanup_mmap;
+        }
+
+        // process each page
+        uintptr_t start = ph.p_va, end, la = ROUNDDOWN(start, PGSIZE);
+        uintptr_t off, size;
+        ret = -E_NO_MEM;
+        
+        end = ph.p_va + ph.p_filesz;
+        // (3.4) call pgdir_alloc_page to allocate page for TEXT/DATA, read contents in file
+        //       and copy them into the new allocated pages
+        while (start < end) {
+            if ((page = pgdir_alloc_page(mm->pgdir, la, perm)) == NULL) {
+                goto bad_cleanup_mmap;
+            }
+            off = start - la, size = PGSIZE - off, la += PGSIZE;
+            if (end < la) {
+                size -= la - end;
+            }
+
+            if ((ret = load_icode_read(fd, page2kva(page) + off, size, ph.p_offset + start - ph.p_va)) != 0) {
+                goto bad_cleanup_mmap;
+            }
+            start += size;
+        }
+        
+        // (3.5) call pgdir_alloc_page to allocate pages for BSS, memset zero in these pages
+        end = ph.p_va + ph.p_memsz;
+        if (start < la) {
+            /* ph->p_memsz == ph->p_filesz */
+            if (start == end) {
+                continue ;
+            }
+            off = start + PGSIZE - la, size = PGSIZE - off;
+            if (end < la) {
+                size -= la - end;
+            }
+            memset(page2kva(page) + off, 0, size);
+            start += size;
+            assert((end < la && start == end) || (end >= la && start == la));
+        }
+
+        while (start < end) {
+            if ((page = pgdir_alloc_page(mm->pgdir, la, perm)) == NULL) {
+                goto bad_cleanup_mmap;
+            }
+            off = start - la, size = PGSIZE - off, la += PGSIZE;
+            if (end < la) {
+                size -= la - end;
+            }
+            memset(page2kva(page) + off, 0, size);
+            start += size;
+        }
+    }
+    
+    // (4) call mm_map to setup user stack, and put parameters into user stack
+    vm_flags = VM_READ | VM_WRITE | VM_STACK;
+    if ((ret = mm_map(mm, USTACKTOP - USTACKSIZE, USTACKSIZE, vm_flags, NULL)) != 0) {
+        goto bad_cleanup_mmap;
+    }
+    assert(pgdir_alloc_page(mm->pgdir, USTACKTOP-PGSIZE , PTE_USER) != NULL);
+    assert(pgdir_alloc_page(mm->pgdir, USTACKTOP-2*PGSIZE , PTE_USER) != NULL);
+    assert(pgdir_alloc_page(mm->pgdir, USTACKTOP-3*PGSIZE , PTE_USER) != NULL);
+    assert(pgdir_alloc_page(mm->pgdir, USTACKTOP-4*PGSIZE , PTE_USER) != NULL);
+    
+    // (5) setup current process's mm, cr3, reset pgidr (using lsatp MARCO)
+    mm_count_inc(mm);
+    current->mm = mm;
+    current->pgdir = mm->pgdir;
+    lsatp(PADDR(mm->pgdir));
+
+    // (6) setup uargc and uargv in user stacks
+    // User stack layout:
+    // [ args strings ]
+    // [ argv pointers ]
+    // [ argc ] -- in a0 register actually
+    
+    uintptr_t stacktop = USTACKTOP;
+    char **uargv_ptrs = NULL; 
+    int i_argc;
+    
+    // Allocate temp array for pointers
+    if ((uargv_ptrs = kmalloc((argc + 1) * sizeof(char *))) == NULL) {
+        ret = -E_NO_MEM;
+        goto bad_cleanup_mmap;
+    }
+
+    // Push strings
+    for (i_argc = 0; i_argc < argc; i_argc++) {
+        size_t len = strnlen(kargv[i_argc], EXEC_MAX_ARG_LEN + 1);
+        stacktop -= (len + 1);
+        memcpy((void *)stacktop, kargv[i_argc], len + 1);
+        uargv_ptrs[i_argc] = (char *)stacktop;
+    }
+    uargv_ptrs[argc] = 0;
+    
+    // Align stack
+    stacktop = ROUNDDOWN(stacktop, sizeof(uintptr_t));
+    
+    // Push argv pointers
+    stacktop -= (argc + 1) * sizeof(char *);
+    long *argv_base = (long *)stacktop; 
+    for(i_argc = 0; i_argc <= argc; i_argc++) {
+        argv_base[i_argc] = (long)uargv_ptrs[i_argc];
+    }
+    
+    // Free temp array
+    kfree(uargv_ptrs);
+    
+    // (7) setup trapframe for user environment
+    struct trapframe *tf = current->tf;
+    memset(tf, 0, sizeof(struct trapframe));
+    tf->gpr.sp = stacktop;
+    tf->epc = elf.e_entry;
+    tf->gpr.a0 = argc;
+    tf->gpr.a1 = (uintptr_t)argv_base;
+    
+    tf->status = read_csr(sstatus);
+    tf->status &= ~SSTATUS_SPP;
+    tf->status |= SSTATUS_SPIE;
+
+    return 0;
+
+bad_cleanup_mmap:
+    exit_mmap(mm);
+bad_elf_cleanup_pgdir:
+    put_pgdir(mm);
+bad_pgdir_cleanup_mm:
+    mm_destroy(mm);
+bad_mm:
+    return ret;
 }
 
 // this function isn't very correct in LAB8
