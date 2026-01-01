@@ -5,6 +5,7 @@
 # Common build outputs used in this repository
 bin/
 obj/
+disk0/
 *.img
 *.log
 
