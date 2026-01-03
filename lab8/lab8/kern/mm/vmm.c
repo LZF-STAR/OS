@@ -349,6 +349,89 @@ check_vma_struct(void)
 
     cprintf("check_vma_struct() succeeded!\n");
 }
+
+/* do_pgfault - Page Fault Handler
+ *
+ * Handle page faults including demand paging and COW.
+ *
+ * @mm:         Memory management struct of current process
+ * @error_code: Error code (cause of page fault)
+ * @addr:       Virtual address that triggered page fault (stored in stval)
+ *
+ * Return: 0 on success, negative on error
+ */
+int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
+{
+    // Check if mm is valid
+    if (mm == NULL)
+    {
+        return -E_INVAL;
+    }
+
+    // Align address to page boundary
+    uintptr_t la = ROUNDDOWN(addr, PGSIZE);
+    
+    // Find VMA containing this address
+    struct vma_struct *vma = find_vma(mm, la);
+    if (vma == NULL || vma->vm_start > la)
+    {
+        // Address not in any valid VMA range
+        return -E_INVAL;
+    }
+
+    // Check permission based on VMA flags
+    uint32_t perm = PTE_U | PTE_V;
+    if (vma->vm_flags & VM_WRITE) {
+        perm |= PTE_W;
+    }
+    if (vma->vm_flags & VM_READ) {
+        perm |= PTE_R;
+    }
+    if (vma->vm_flags & VM_EXEC) {
+        perm |= PTE_X;
+    }
+
+    // Get page table entry (create if needed)
+    pte_t *ptep = get_pte(mm->pgdir, la, 1);
+    if (ptep == NULL)
+    {
+        return -E_NO_MEM;
+    }
+
+    if (*ptep == 0)
+    {
+        // Page not present, allocate new page (demand paging)
+        if (pgdir_alloc_page(mm->pgdir, la, perm) == NULL)
+        {
+            return -E_NO_MEM;
+        }
+    }
+    else
+    {
+        // Page present but permission issue (e.g., COW)
+        // For now, just try to update permissions
+        struct Page *page = pte2page(*ptep);
+        if (page_ref(page) > 1)
+        {
+            // COW: need to copy
+            struct Page *npage = alloc_page();
+            if (npage == NULL)
+            {
+                return -E_NO_MEM;
+            }
+            memcpy(page2kva(npage), page2kva(page), PGSIZE);
+            page_insert(mm->pgdir, npage, la, perm);
+        }
+        else
+        {
+            // Just update permission
+            page_insert(mm->pgdir, page, la, perm);
+        }
+    }
+
+    return 0;
+}
+
 bool user_mem_check(struct mm_struct *mm, uintptr_t addr, size_t len, bool write)
 {
     if (mm != NULL)
