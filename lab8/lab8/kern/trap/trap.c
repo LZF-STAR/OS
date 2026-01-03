@@ -16,6 +16,7 @@
 #include <sync.h>
 #include <sbi.h>
 #include <proc.h>
+#include <dev.h>
 
 #define TICK_NUM 2
 
@@ -197,12 +198,30 @@ void exception_handler(struct trapframe *tf)
         break;
     case CAUSE_FETCH_PAGE_FAULT:
         cprintf("Instruction page fault\n");
+        if (current != NULL && current->mm != NULL && do_pgfault(current->mm, tf->cause, tf->tval) == 0)
+        {
+            break;
+        }
+        print_trapframe(tf);
+        do_exit(-E_KILLED);
         break;
     case CAUSE_LOAD_PAGE_FAULT:
+        if (current != NULL && current->mm != NULL && do_pgfault(current->mm, tf->cause, tf->tval) == 0)
+        {
+            break;
+        }
         cprintf("Load page fault\n");
+        print_trapframe(tf);
+        do_exit(-E_KILLED);
         break;
     case CAUSE_STORE_PAGE_FAULT:
+        if (current != NULL && current->mm != NULL && do_pgfault(current->mm, tf->cause, tf->tval) == 0)
+        {
+            break;
+        }
         cprintf("Store/AMO page fault\n");
+        print_trapframe(tf);
+        do_exit(-E_KILLED);
         break;
     default:
         print_trapframe(tf);
