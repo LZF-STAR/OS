@@ -125,7 +125,13 @@ void interrupt_handler(struct trapframe *tf)
         clock_set_next_event();
         ++ticks;
         run_timer_list();
-        dev_stdin_write(cons_getc());
+        {
+            // Read all available characters from console
+            int c;
+            while ((c = cons_getc()) != 0) {
+                dev_stdin_write(c);
+            }
+        }
         break;
     case IRQ_H_TIMER:
         cprintf("Hypervisor software interrupt\n");

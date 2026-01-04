@@ -753,7 +753,7 @@ load_icode(int fd, int argc, char **kargv)
             ret = -E_INVAL_ELF;
             goto bad_cleanup_mmap;
         }
-        if (ph.p_filesz == 0) {
+        if (ph.p_memsz == 0) {
             continue ;
         }
         vm_flags = 0, perm = PTE_U | PTE_V;
@@ -792,11 +792,8 @@ load_icode(int fd, int argc, char **kargv)
         
         // (3.5) call pgdir_alloc_page to allocate pages for BSS, memset zero in these pages
         end = ph.p_va + ph.p_memsz;
-        if (start < la) {
-            /* ph->p_memsz == ph->p_filesz */
-            if (start == end) {
-                continue ;
-            }
+        if (start < la && start < end) {
+            /* Handle partial BSS page that shares with TEXT/DATA */
             off = start + PGSIZE - la, size = PGSIZE - off;
             if (end < la) {
                 size -= la - end;
@@ -832,7 +829,7 @@ load_icode(int fd, int argc, char **kargv)
     // (5) setup current process's mm, cr3, reset pgidr (using lsatp MARCO)
     mm_count_inc(mm);
     current->mm = mm;
-    current->pgdir = mm->pgdir;
+    current->pgdir = PADDR(mm->pgdir);  // FIX: store physical address
     lsatp(PADDR(mm->pgdir));
 
     // (6) setup uargc and uargv in user stacks
@@ -872,6 +869,9 @@ load_icode(int fd, int argc, char **kargv)
     
     // Free temp array
     kfree(uargv_ptrs);
+    
+    // Close the ELF file
+    sysfile_close(fd);
     
     // (7) setup trapframe for user environment
     struct trapframe *tf = current->tf;
